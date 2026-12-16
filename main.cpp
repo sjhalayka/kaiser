@@ -3,6 +3,7 @@
 //  Single-file C++17 / OpenGL 4.3 / GLUT (freeglut) / GLEW
 //
 //  * Single player against computer players (three strengths)
+//  * Tutorial with a coach that suggests what to do on every turn, and why
 //  * Network play for 2-4 people; the computer fills empty seats
 //
 //  BUILD
@@ -19,6 +20,7 @@
 //  RUN
 //    ./kaiser                        menus
 //    ./kaiser --solo                 straight into a game against the computer
+//    ./kaiser --tutorial             learn the game with the coach
 //    ./kaiser --host                 open a table other people can join
 //    ./kaiser --join 192.168.1.20    join a table (add :port if it is not 5253)
 //    ./kaiser --name Olga --port 5253 --size 1600x900 --fullscreen
@@ -526,7 +528,37 @@ static int plainBid(const View& v, int seat, u32 hand, const u8 bids[4]) {
     return pick;
 }
 
-struct Decision { int value = 0; int worlds = 0; };
+//  The extra numbers are what the coach explains its advice with.
+struct Option { int value; double worth, points; };                  // worth: to the match; points: our side's, this hand
+struct Tally {                                                       // points our side took in the imagined deals
+    int n = 0, at[24] = {};
+    void add(int p) { ++n; ++at[std::clamp(p + 5, 0, 23)]; }
+    //  Real play ends up about a point short of perfect play; see prospect().
+    double mean() const { double s = 0; for (int i = 0; i < 24; ++i) s += at[i] * (i - 5); return n ? s / n - 1 : 0; }
+    double reach(int p) const {
+        double s = 0;
+        for (int i = 0; i < 24; ++i) s += at[i] * ((i - 5 >= p ? 0.25 : 0) + (i - 6 >= p ? 0.5 : 0) + (i - 7 >= p ? 0.25 : 0));
+        return n ? s / n : 0;
+    }
+};
+static const int ENOUGH = 12;                                        // fewer deals than this say too little
+struct Decision { int value = 0; int worlds = 0; vector<Option> options; Tally tally[5]; };
+
+//  What the cards played so far prove: who is out of what, and what is still hidden.
+struct Known { int need[4]; bool out[4][4]; u32 unseen; u32 gone[4]; };
+static Known study(const View& v) {
+    Known k{};
+    u32 seen = v.hand;
+    for (int s = 0; s < 4; ++s) k.need[s] = 8;
+    for (auto& t : tricksOf(v)) for (int i = 0; i < t.n; ++i) {
+        int s = (t.leader + i) & 3, c = t.card[i];
+        seen |= bit(c); k.gone[s] |= bit(c); k.need[s]--;
+        if (suitOf(c) != suitOf(t.card[0])) k.out[s][suitOf(t.card[0])] = true;
+    }
+    k.unseen = ~seen;
+    k.need[v.me] = 0;
+    return k;
+}
 
 class Brain {
     Solver solver;
@@ -612,20 +644,6 @@ class Brain {
         return w + 1e-6f;
     }
 
-    struct Known { int need[4]; bool out[4][4]; u32 unseen; u32 gone[4]; };
-    static Known study(const View& v) {
-        Known k{};
-        u32 seen = v.hand;
-        for (int s = 0; s < 4; ++s) k.need[s] = 8;
-        for (auto& t : tricksOf(v)) for (int i = 0; i < t.n; ++i) {
-            int s = (t.leader + i) & 3, c = t.card[i];
-            seen |= bit(c); k.gone[s] |= bit(c); k.need[s]--;
-            if (suitOf(c) != suitOf(t.card[0])) k.out[s][suitOf(t.card[0])] = true;
-        }
-        k.unseen = ~seen;
-        k.need[v.me] = 0;
-        return k;
-    }
     //  Pick one believable deal out of several candidates.
     bool imagine(const View& v, const Known& k, u32 hands[4]) {
         const int TRY = 10;
@@ -645,6 +663,7 @@ class Brain {
     }
 
 public:
+    bool teach = false;                           // also work out the points for every trump, for the coach
     struct Limits { int worlds; double seconds; };
     static Limits limits(int level, bool bidding) { return level >= 2 ? Limits{ 160, 1.1 } : bidding ? Limits{ 20, 0.6 } : Limits{ 8, 0.3 }; }
 
@@ -704,11 +723,11 @@ public:
         float value[24];
         for (int p = 0; p < 24; ++p) value[p] = worth(v, v.contract, v.bidder, p - 5, us);
 
-        double sum[8] = {}; double t0 = now(); Limits L = limits(level, false);
+        double sum[8] = {}, took[8] = {}; double t0 = now(); Limits L = limits(level, false);
         for (; d.worlds < L.worlds && (now() - t0 < L.seconds || d.worlds < 2) && !(stop && *stop); ++d.worlds) {
             u32 h[4];
             if (!imagine(v, k, h)) break;
-            double add[8]; int guess = 5 - pts[0] / 2;
+            double add[8]; int end[8], guess = 5 - pts[0] / 2;
             for (int i = 0; i < m; ++i) {
                 u32 g[4] = { h[0], h[1], h[2], h[3] };
                 int c = mv[i]; g[v.me] &= ~bit(c);
@@ -720,15 +739,17 @@ public:
                     }, guess);
                 guess = r;
                 add[i] = value[std::clamp(pts[0] + r + 5, 0, 23)];
+                end[i] = us == 0 ? pts[0] + r : 10 - pts[0] - r;
             }
             if (stop && *stop) break;
-            for (int i = 0; i < m; ++i) sum[i] += add[i];
+            for (int i = 0; i < m; ++i) { sum[i] += add[i]; took[i] += end[i]; }
         }
         if (!d.worlds) return d;
         double bestV = -1e9; int bi = 0;
         for (int i = 0; i < m; ++i) {
             double s = sum[i] / d.worlds - 1e-5 * (rankOf(mv[i]) + (suitOf(mv[i]) == v.trump ? 4 : 0));
             if (s > bestV) { bestV = s; bi = i; }
+            d.options.push_back({ cheapest(v, legal, mv[i], k.unseen | onTable), s, took[i] / d.worlds });
         }
         d.value = cheapest(v, legal, mv[bi], k.unseen | onTable);
         return d;
@@ -748,17 +769,20 @@ public:
         Decision d; d.value = bestSuit(v.hand);
         if (level == 0) return d;
         Known k = study(v);
-        double sum[4] = {}, t0 = now(); Limits L = limits(level, true);
+        double sum[4] = {}, t0 = now(); Limits L = limits(level, true); if (teach) L.seconds = std::max(L.seconds, 2.5);
         for (; d.worlds < L.worlds && (now() - t0 < L.seconds || d.worlds < 2) && !(stop && *stop); ++d.worlds) {
             u32 h[4];
             if (!imagine(v, k, h)) break;
             for (int t = 0; t < 4; ++t) {
                 solver.set(h, t, stop);
-                sum[t] += prospect(v, v.contract, v.me, solver.solve(v.me), teamOf(v.me));
+                int p = solver.solve(v.me);
+                sum[t] += prospect(v, v.contract, v.me, p, teamOf(v.me));
+                d.tally[t].add(teamOf(v.me) == 0 ? p : 10 - p);
             }
         }
         if (stop && *stop) return d;
         if (d.worlds) for (int t = 0; t < 4; ++t) if (sum[t] > sum[d.value] + 1e-9) d.value = t;
+        if (d.worlds) for (int t = 0; t < 4; ++t) d.options.push_back({ t, sum[t] / d.worlds, d.tally[t].mean() });
         return d;
     }
 
@@ -777,7 +801,7 @@ public:
         vector<double> rest(cand.size(), 0.0);                                         // everything else
         bool tryT[4]; float top; bestSuit(v.hand, &top);                               // skip hopeless trumps
         for (int t = 0; t < 4; ++t) tryT[t] = estimate(v.hand, t) > top - 1.6f;
-        double t0 = now(); Limits L = limits(level, true);
+        double t0 = now(); Limits L = limits(level, true); if (teach) L.seconds = std::max(L.seconds, 2.5);
         for (; d.worlds < L.worlds && (now() - t0 < L.seconds || d.worlds < 2) && !(stop && *stop); ++d.worlds) {
             u32 h[4];
             if (!imagine(v, k, h)) break;
@@ -796,8 +820,9 @@ public:
                 if (who == v.me && !bidNo(high)) for (int t = 0; t < 4; ++t) suitSum[i][size_t(t)] += tryT[t] ? prospect(v, high, who, solve(who, t), us) : -9;
                 else rest[i] += prospect(v, high, who, solve(who, bidNo(high) ? NOTRUMP : bestSuit(h[who])), us);
             }
+            if (teach) for (int t = 0; t < 5; ++t) if (t == NOTRUMP || tryT[t]) { int p = solve(v.me, t); d.tally[t].add(us == 0 ? p : 10 - p); }
         }
-        if (!d.worlds || (stop && *stop)) return d;
+        if (!d.worlds || (stop && *stop) || (teach && d.worlds < ENOUGH)) return d;
         double bv = -1e9;
         for (size_t i = 0; i < cand.size(); ++i) {
             double s = rest[i] + *std::max_element(suitSum[i].begin(), suitSum[i].end());
@@ -812,6 +837,323 @@ public:
         return choosePlay(v, level, stop);
     }
     Solver& exact() { return solver; }
+};
+
+// ============================================================================
+//  2b. THE COACH  (tutorial mode)
+// ============================================================================
+//
+//  Asks the Hard player what it would do with the cards you can see, then puts
+//  the reasons into words. It gets the same View you do, so it can't peek, and
+//  everything it states as certain has to follow from cards already seen.
+
+static string num(int n);                         // in the drawing section
+
+struct Advice {
+    string head; vector<string> body;
+    int value = -1;                               // the bid, suit or card to point at
+    void say(const string& s) { if (!s.empty()) body.push_back(s); }
+};
+
+static string suitWord(int s) { string n = SUIT_NAME[s]; n.pop_back(); return n; }     // "club"
+static string capital(string s) { s[0] = char(std::toupper(u8(s[0]))); return s; }
+static string rankWord(int c) {
+    static const char* const W[] = { "7", "8", "9", "10", "jack", "queen", "king", "ace" };
+    return cardPoints(c) ? rankName(c) : W[rankOf(c)];
+}
+static string cardWord(int c) { return rankWord(c) + " of " + SUIT_NAME[suitOf(c)]; }
+static string count(int n, const string& thing) { return std::to_string(n) + " " + thing + (n == 1 ? "" : "s"); }
+static string bidWord(int b) { return std::to_string(bidPoints(b)) + (bidNo(b) ? " no trump" : ""); }
+
+//  "5 clubs, including the ace and king"
+static string holding(u32 hand, int s) {
+    u32 m = hand & suitMask(s); int n = bits(m);
+    if (n == 1) return "just the " + rankWord(lowBit(m));
+    vector<string> top;
+    for (int r = 7; r >= 5; --r) if (m & bit(s * 8 + r)) top.push_back(rankWord(s * 8 + r));
+    string o = count(n, suitWord(s));
+    if (top.empty()) return o + ", all low";
+    o += ", including the ";
+    for (size_t i = 0; i < top.size(); ++i) o += (i ? i + 1 == top.size() ? " and " : ", " : "") + top[i];
+    return o;
+}
+static string oddsWord(double p) {
+    int n = int(p * 10 + 0.5);
+    return n <= 0 ? "almost never" : n >= 10 ? "almost every time" : "about " + count(n, "time") + " in 10";
+}
+
+static Advice adviseBid(const View& v, const Decision& d) {
+    Advice o; o.value = d.value;
+    const int b = d.value, high = v.highBid(), mate = partner(v.me);
+    int holder = -1;
+    for (int i = 1; i <= 4; ++i) { int s = (v.dealer + i) & 3; if (high && v.bids[s] == high) holder = s; }
+    o.head = b == BID_PASS ? "Pass" : "Bid " + bidWord(b);
+    int best = bestSuit(v.hand);
+    for (int t = 0; t < 4; ++t) if (d.tally[t].n && (!d.tally[best].n || d.tally[t].mean() > d.tally[best].mean())) best = t;
+    auto odds = [&](int bid) { const Tally& t = d.tally[bidNo(bid) ? int(NOTRUMP) : best]; return t.n >= ENOUGH ? t.reach(bidPoints(bid)) : -1.0; };
+    auto about = [&](int t) { return "about " + count(std::clamp(int(d.tally[t].mean() + 0.5), 0, 12), "point"); };
+
+    if (b != BID_PASS && bidNo(b)) {
+        o.say("You have high cards to win tricks without a trump suit." + (d.tally[NOTRUMP].n >= ENOUGH ? " With no trump, your side should take " + about(NOTRUMP) + "." : ""));
+    }
+    else if (bits(v.hand & suitMask(best)) < 3) {
+        o.say(string("You don't have a long suit to make trump.") + (d.tally[best].n >= ENOUGH ? " Even with your best one, " + string(SUIT_NAME[best]) + ", your side should take " + about(best) + "." : ""));
+    }
+    else {
+        o.say("Your best suit for trump is " + string(SUIT_NAME[best]) + ": " + holding(v.hand, best) + "."
+            + (d.tally[best].n >= ENOUGH ? " With that as trump, your side should take " + about(best) + "." : ""));
+    }
+    if (b == BID_PASS) {
+        int low = 0;
+        for (int x = v.rules.minBid * 2; x <= 25 && !low; ++x) if (v.legalBid(x)) low = x;
+        double p = low ? odds(low) : -1;
+        if (!low) o.say("Nobody can go higher than " + bidWord(high) + ".");
+        else if (holder == mate) o.say(v.name[mate] + " is your partner and already has the bid. There's no need to take it over.");
+        else if (p >= 0) {
+            o.say("The lowest you can bid is " + bidWord(low) + ". You'd make that " + oddsWord(p) + (p < 0.55 ? ", and a miss costs you the whole bid." : ", but passing comes out slightly better."));
+        }
+        else o.say("That doesn't look strong enough to bid " + bidWord(low) + ".");
+    }
+    else {
+        double p = odds(b);
+        if (!high && v.me == v.dealer) o.say(string("Everyone passed, so as the dealer you have to bid.") + (b == v.rules.minBid * 2 ? " The lowest bid risks the least." : ""));
+        else if (b == high) o.say("You're the dealer, so you can take the bid for the same amount.");
+        if (holder == mate) o.say("This takes the bid over from " + v.name[mate] + ", your partner.");
+        if (p >= 0.45) o.say("You'd make it " + oddsWord(p) + "." + (bidNo(b) ? " No trump counts double, made or missed." : ""));
+        else if (p >= 0 && (high || v.me != v.dealer)) o.say("It's a gamble. You'd make it " + oddsWord(p) + ". " + (high && holder != mate ? "But letting the other side have " + bidWord(high) + " looks worse" + (bidNo(high) ? ", because no trump counts double." : ".") : holder == mate && bidNo(high) && !bidNo(b) ? v.name[mate] + "'s no trump bid looks shaky with your hand, and missing it would cost double." : "Passing looks worse still."));
+        else if (p >= 0) o.say("You'd make it " + oddsWord(p) + ".");
+    }
+    return o;
+}
+
+static Advice adviseTrump(const View& v, const Decision& d) {
+    Advice o; o.value = d.value;
+    o.head = "Choose " + string(SUIT_NAME[d.value]);
+    o.say("You have " + holding(v.hand, d.value) + ". A trump beats any card of another suit, so you want plenty of them.");
+    const Option* mine = nullptr, * next = nullptr;
+    for (const Option& x : d.options) if (x.value == d.value) mine = &x; else if (!next || x.worth > next->worth) next = &x;
+    if (mine) o.say("Your side should take about " + count(std::clamp(int(mine->points + 0.5), 0, 12), "point") + ". You need " + std::to_string(bidPoints(v.contract)) + ".");
+    if (mine && next && mine->worth - next->worth < 0.008) o.say("Close call: " + string(SUIT_NAME[next->value]) + " would do about as well.");
+    o.say("You also lead the first card.");
+    return o;
+}
+
+//  Where the bid stands, in one line.
+static string standing(const View& v) {
+    int pts[2]; pointsSoFar(v, pts);
+    int us = teamOf(v.me), bt = teamOf(v.bidder), need = bidPoints(v.contract), have = pts[bt];
+    int left = 8; bool threeOut = true, fiveOut = true;               // what the unfinished tricks can still bring
+    for (auto& t : tricksOf(v)) if (t.n == 4) { --left; for (int c : t.card) { threeOut &= c != THREE_SPADES; fiveOut &= c != FIVE_HEARTS; } }
+    const bool reach = have + left + (fiveOut ? 5 : 0) >= need, counts = !v.rules.bidToGoOut || v.score[us] < v.target - 7;
+    const string still = counts ? " Every point you take still counts for you." : " This close to the target, you only add points on your own side's bid.";
+    if (bt == us) {
+        if (!reach) return "Your side can't reach " + std::to_string(need) + " any more, but every trick you take keeps points from the other side.";
+        if (have >= need) return "You have the " + std::to_string(need) + " you need." + (threeOut ? " Just watch out for the 3 of spades." : " Anything more is extra.");
+        return "Your side needs " + count(need, "point") + " and has " + num(have) + " so far.";
+    }
+    if (!reach) return "The other side can't reach " + std::to_string(need) + " any more." + still;
+    if (have >= need) return "The other side has the " + std::to_string(need) + " they need" + (threeOut ? ", unless you can make them take the 3 of spades." : "." + still);
+    return "The other side needs " + count(need, "point") + " and has " + num(have) + " so far. Try to stop them.";
+}
+
+//  Can an opponent who plays after me beat card c? 1: with a higher card of its
+//  suit, 2: by trumping it. Nothing here guesses; 0 means it can't happen.
+static int threats(const View& v, const Known& k, int c, int led) {
+    int out = 0;
+    for (int i = (v.nPlayed & 3) + 1; i < 4; ++i) {
+        int s = (v.me + i - (v.nPlayed & 3)) & 3;
+        if (teamOf(s) == teamOf(v.me)) continue;
+        for (int x = 0; x < 32; ++x) {
+            if (!(k.unseen & bit(x)) || k.out[s][suitOf(x)] || !beats(x, c, v.trump)) continue;
+            if (suitOf(x) != suitOf(c)) out |= 2;
+            else if (suitOf(c) == led || led != v.trump) out |= 1;
+        }
+    }
+    return out;
+}
+
+//  Could my partner, playing after me, still beat card c?
+static bool mateCould(const View& v, const Known& k, int c) {
+    const int p = partner(v.me);
+    for (int x = 0; x < 32; ++x) if ((k.unseen & bit(x)) && !k.out[p][suitOf(x)] && beats(x, c, v.trump)) return true;
+    return false;
+}
+
+static string whyLead(const View& v, const Known& k, int c) {
+    const int s = suitOf(c), t = threats(v, k, c, s); const string mate = v.name[partner(v.me)];
+    const bool trumps = s == v.trump, fiveOut = k.unseen & bit(FIVE_HEARTS);
+    if (c == THREE_SPADES) return t == 0 ? "The other side can't beat it, so your side takes the 3 points off. Even so, your other choices look worse."
+        : "The 3 is the lowest spade, and it takes 3 points off whoever wins the trick. You're hoping that's the other side.";
+    if (c == FIVE_HEARTS) return t == 0 ? "The other side can't beat it, so the 5 points are safe." : "It's risky, but it looks like the best way left to bring the 5 home.";
+    string catch5 = s == HEARTS && fiveOut && !(t & 1) ? " It might catch the 5 of hearts, too." : "";
+    if (t == 0) return "The other side can't beat it, so your side wins this trick." + catch5;
+    if (t == 2) return "The other side has no higher " + suitWord(s) + ". Only a trump can beat it." + catch5;
+    if (trumps) return "Leading trump makes the other side use theirs up, so they can't use them on your good cards later.";
+    if (v.trump < 4 && bits(v.hand & suitMask(s)) == 1 && (v.hand & suitMask(v.trump)))
+        return "It's your only " + suitWord(s) + ". Once it's gone, you can trump the next time " + SUIT_NAME[s] + " are led.";
+    bool bigger = false;
+    for (int x = 0; x < 32; ++x) if ((v.hand & bit(x)) && !cardPoints(x) && (rankOf(x) > rankOf(c) || (suitOf(x) == v.trump && !trumps))) bigger = true;
+    if (rankOf(c) >= 5) return "It may lose to a higher " + suitWord(s) + ", but that pulls a big card out of someone's hand.";
+    if (!mateCould(v, k, c)) return bigger ? "It may well lose, but it keeps your bigger cards for later." : "It may lose, but your other choices look worse.";
+    return "It isn't a sure winner, but it gives " + mate + " a chance to win the trick" + (bigger ? " and keeps your bigger cards for later." : ".");
+}
+
+static string whyFollow(const View& v, const Known& k, const TrickInfo& t, u32 legal, int c) {
+    const int led = suitOf(t.card[0]), best = t.card[(t.winner - t.leader) & 3];
+    const bool mate = t.winner == partner(v.me), last = t.n == 3, wins = beats(c, best, v.trump);
+    const string lead = v.name[t.winner], pal = v.name[partner(v.me)];
+    const int pot = t.points + cardPoints(c);
+    bool three = false, five = false;
+    for (int i = 0; i < t.n; ++i) { three |= t.card[i] == THREE_SPADES; five |= t.card[i] == FIVE_HEARTS; }
+    bool couldWin = false;
+    for (int x = 0; x < 32; ++x) if ((legal & bit(x)) && beats(x, best, v.trump)) couldWin = true;
+
+    if (wins) {
+        int th = threats(v, k, c, led);
+        string how = suitOf(c) != led ? "You have no " + string(SUIT_NAME[led]) + ", so you can trump this." : "It beats " + lead + "'s " + rankWord(best) + ".";
+        if (three || c == THREE_SPADES) how += five || c == FIVE_HEARTS ? " The 3 of spades comes with it, but so does the 5 of hearts." : " The 3 of spades comes with it, but your other choices look worse.";
+        if (last) {
+            how += " You play last, so the trick is yours";
+            return how + ((five || c == FIVE_HEARTS) && pot > 3 ? ", and the 5 of hearts with it." : ".");
+        }
+        if (five && !three) how += " The 5 of hearts is in this trick, so it's worth fighting for.";
+        if (th == 0) return how + " The other side can't beat it.";
+        if (th == 2) return how + " Only a trump can beat it now.";
+        if (mate) return how + " " + pal + " was ahead, but this is harder for the other side to beat.";
+        return how + " The other side could still go higher, but it makes them spend a better card.";
+    }
+    if (mate) {
+        int th = last ? 0 : threats(v, k, best, led);
+        if (c == FIVE_HEARTS) return th == 0 ? pal + " has this trick won. Put the 5 on it, and your side gets those 5 points." : pal + " is ahead. If that holds up, the 5 is worth 5 points to your side.";
+        if (c == THREE_SPADES) return pal + " is ahead, so the 3 may cost your side 3 points. Even so, keeping it looks worse.";
+        if (th == 0) return pal + " has this trick won, so you can save your better cards.";
+        return pal + " is ahead with the " + cardWord(best) + ", so there's no need to spend a better card.";
+    }
+    if (c == THREE_SPADES) return lead + " is ahead. Drop the 3 here and the other side loses 3 points" + (last ? "." : " if they keep the trick.");
+    if (c == FIVE_HEARTS) return "It hurts to give up the 5, but your other choices look worse from here.";
+    if (three && !five) return "The 3 of spades is in this trick, so it costs points to win it. Let the other side have it.";
+    if (!couldWin) {
+        const string then = legal & bit(FIVE_HEARTS) ? "don't give them the 5 of hearts." : "give up as little as you can.";
+        return (suitOf(best) != led ? lead + " trumped it with the " + cardWord(best) + ", so you can't win it. " + capital(then) : "You can't beat " + lead + "'s " + cardWord(best) + ", so " + then)
+            + (t.n == 1 && mateCould(v, k, best) ? " " + pal + " plays after you and may still win it." : "");
+    }
+    return "You could win this, but it looks better to save that card for later.";
+}
+
+static Advice advisePlay(const View& v, const Decision& d) {
+    Advice o; o.value = d.value;
+    const int c = d.value; const bool leading = !(v.nPlayed & 3);
+    const Known k = study(v); const auto tricks = tricksOf(v);
+    const int led = leading ? -1 : suitOf(tricks.back().card[0]);
+    const u32 legal = legalPlays(v.hand, led);
+    o.head = (leading ? "Lead the " : "Play the ") + cardWord(c);
+    if (bits(v.hand) == 1) o.say("It's your last card.");
+    else if (bits(legal) == 1) o.say("It's your only " + suitWord(led) + ", and you have to follow suit.");
+    else {
+        if (v.handNo == 1) {                                         // spell the rules out on the first hand
+            if (leading) o.say("You lead, so you can play any card.");
+            else if (v.hand & suitMask(led)) o.say(capital(SUIT_NAME[led]) + " were led and you have some, so you have to play one.");
+            else if (!beats(c, tricks.back().card[0], v.trump)) o.say("You have no " + string(SUIT_NAME[led]) + ", so you can play any card.");
+        }
+        o.say(leading ? whyLead(v, k, c) : whyFollow(v, k, tricks.back(), legal, c));
+    }
+    const Option* mine = nullptr, * next = nullptr;
+    for (const Option& x : d.options) if (x.value == c) mine = &x; else if (!next || x.worth > next->worth) next = &x;
+    if (mine && next) {
+        double ahead = mine->points - next->points;
+        if (mine->worth - next->worth < 0.006) o.say("Close call: the " + cardWord(next->value) + " is about as good.");
+        else if (ahead >= 1.5) o.say("This one matters. It's worth about " + std::to_string(int(ahead + 0.5)) + " points more than your next best card.");
+    }
+    o.say(standing(v));
+    return o;
+}
+
+static Advice advise(const View& v, const Decision& d) {
+    return v.phase == PH_BID ? adviseBid(v, d) : v.phase == PH_TRUMP ? adviseTrump(v, d) : advisePlay(v, d);
+}
+
+//  What just happened, for when it isn't your turn.
+static Advice narrate(const View& v) {
+    Advice o; const int us = teamOf(v.me);
+    auto side = [&](int team) { return team == us ? string("your side") : string("the other side"); };
+    auto name = [&](int s) { return s == v.me ? string("You") : v.name[s]; };
+    auto their = [&](int s) { return s == v.me ? string("Your") : v.name[s] + "'s"; };
+    if (v.phase == PH_BID) {
+        int prev = (v.turn + 3) & 3, b = v.bids[prev];
+        o.head = "The bidding";
+        if (b == BID_NONE) o.say(v.name[v.turn] + " sits to the left of the dealer and bids first. Everyone gets one turn.");
+        else if (b == BID_PASS) o.say(name(prev) + " passed.");
+        else if (bidNo(b)) o.say(name(prev) + " bid " + bidName(b) + ". That's a promise to take " + std::to_string(bidPoints(b)) + " points with no trump suit. It beats a plain " + std::to_string(bidPoints(b)) + ", and it counts double.");
+        else o.say(name(prev) + " bid " + bidName(b) + ". That's a promise that " + side(teamOf(prev)) + " will take at least " + count(bidPoints(b), "point") + ".");
+    }
+    else if (v.phase == PH_TRUMP) {
+        o.head = v.name[v.turn] + " won the bid";
+        o.say("The highest bidder names trump and leads the first card. " + v.name[v.turn] + " has to take " + std::to_string(bidPoints(v.contract)) + " points together with " + (partner(v.turn) == v.me ? "you" : v.name[partner(v.turn)]) + ".");
+    }
+    else if (v.phase == PH_PLAY) {
+        auto tr = tricksOf(v);
+        o.head = v.name[v.turn] + "'s turn";
+        if (!(v.nPlayed & 3)) {
+            if (!v.nPlayed) o.say(v.name[v.turn] + " won the bid and leads the first card. " + (v.trump < 4 ? "Trump is " + string(SUIT_NAME[v.trump]) + "." : "There is no trump this hand."));
+            else o.say(v.name[v.turn] + " won the last trick and leads the next one.");
+        }
+        else {
+            const TrickInfo& t = tr.back(); int best = t.card[(t.winner - t.leader) & 3];
+            o.say((t.winner == v.me ? string("You're") : v.name[t.winner] + " is") + " ahead with the " + cardWord(best) + ".");
+        }
+        o.say(standing(v));
+    }
+    else if (v.phase == PH_TRICK) {
+        const TrickInfo t = tricksOf(v).back(); const int w = t.card[(t.winner - t.leader) & 3], led = suitOf(t.card[0]);
+        o.head = teamOf(t.winner) == us ? "Your side wins it" : "They win it";
+        if (suitOf(w) == led) o.say(their(t.winner) + " " + rankWord(w) + " was the highest " + suitWord(led) + (v.trump < 4 && led != v.trump ? ", and nobody trumped it." : "."));
+        else o.say(capital(SUIT_NAME[led]) + " were led, but " + (t.winner == v.me ? string("your") : v.name[t.winner] + "'s") + " " + cardWord(w) + " is a trump, and trumps beat every other suit.");
+        bool five = false, three = false;
+        for (int x : t.card) { five |= x == FIVE_HEARTS; three |= x == THREE_SPADES; }
+        if (five || three) o.say("The trick is 1 point" + string(five ? ", plus 5 for the 5 of hearts" : "") + (three ? ", minus 3 for the 3 of spades" : "") + ". That makes " + num(t.points) + ".");
+        else o.say("That's 1 point.");
+        o.say(standing(v));
+    }
+    else if (!v.history.empty()) {
+        const HandResult& r = v.history.back(); const int bt = teamOf(r.bidder), ot = 1 - bt, need = bidPoints(r.bid); const bool made = r.gain[bt] > 0;
+        o.head = "Keeping score";
+        string S = bt == us ? "Your side" : "The other side";
+        o.say(S + " bid " + bidWord(r.bid) + " and took " + num(r.pts[bt]) + ". " + (made ? "That makes the bid, so they score everything they took" : "That misses, so they lose the " + std::to_string(need) + " they bid") + (bidNo(r.bid) ? ", doubled for no trump." : "."));
+        if (bt == us) { string& s = o.body.back(); for (const char* w : { "they score", "they took", "they lose", "they bid" }) { size_t i = s.find(w); if (i != string::npos) s.replace(i, 4, "you"); } }
+        if (r.pts[ot] > 0 && r.gain[ot] == 0) o.say((ot == us ? "You took " : "They took ") + num(r.pts[ot]) + ", but this close to the target, points only count on your own side's bid.");
+        else if (r.pts[ot] < 0) o.say((ot == us ? "You took " : "They took ") + num(r.pts[ot]) + ", and that comes off the score.");
+        else if (r.pts[ot] == 0) o.say(ot == us ? "You took nothing, so your score stays the same." : "They took nothing, so their score stays the same.");
+        else o.say((ot == us ? "You keep the " : "They keep the ") + num(r.pts[ot]) + (ot == us ? " you took." : " they took."));
+        if (v.phase == PH_OVER) o.say("That's a whole game. Play again, or turn the coach off in the menu and try on your own.");
+        else if (v.history.size() == 1) o.say("The deal moves one place to the left for the next hand.");
+    }
+    return o;
+}
+
+//  Runs the thinking in the background so the cards keep moving.
+class Coach {
+    Brain brain{ u64(std::random_device{}()) << 32 | 1 };
+    std::future<Decision> job;
+    std::atomic<bool> stop{ false };
+    u32 jobSeq = 0, seq = 0; bool have = false;
+    Advice ready;
+public:
+    const Advice* ask(const View& v) {                               // null until there is an answer
+        if (job.valid()) {
+            if (jobSeq != v.seq) stop = true;
+            if (job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
+            Decision d = job.get();
+            if (!stop) { ready = advise(v, d); seq = v.seq; have = true; }
+            stop = false;
+        }
+        if (have && seq == v.seq) return &ready;
+        jobSeq = v.seq;
+        job = std::async(std::launch::async, [this, v] { return brain.decide(v, 2, &stop); });
+        return nullptr;
+    }
+    Coach() { brain.teach = true; }
+    void forget() { stop = true; if (job.valid()) job.get(); stop = false; have = false; }
+    ~Coach() { forget(); }
 };
 
 // ============================================================================
@@ -1015,7 +1357,7 @@ class Host {
     std::future<Decision> thinking;
     std::atomic<bool> stopThinking{ false };
     u32 thinkSeq = 0; int thinkSeat = 0;
-    double changed = now();
+    double changed = now(), thinkTime = 1, trickTime = 1.5;
     u32 sentSeq = ~0u; bool dirty = true;
     int port_ = 0;
 
@@ -1131,7 +1473,7 @@ class Host {
             if (!computer || thinkSeq != v.seq) stopThinking = true;
             if (thinking.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
             if (stopThinking) { thinking.get(); stopThinking = false; return; }
-            if (now() - changed < (v.phase == PH_PLAY ? 0.65 : 0.95) * PACE) return;
+            if (now() - changed < (v.phase == PH_PLAY ? 0.65 : 0.95) * thinkTime * PACE) return;
             int x = thinking.get().value;
             if (v.phase == PH_BID) game.bid(thinkSeat, x);
             else if (v.phase == PH_TRUMP) game.chooseTrump(thinkSeat, x);
@@ -1189,6 +1531,8 @@ public:
         seatPerson(*conns.back(), 0, name, seed() | 1);
         return mine;
     }
+    void slowDown(bool on) { thinkTime = on ? 1.8 : 1; trickTime = on ? 6 : 1.5; }     // time to read what the coach says
+    void moveOn() { if (game.v.phase == PH_TRICK) changed = now() - 60; }
     void begin() { if (game.v.phase == PH_LOBBY) { game.start(); dirty = true; } }
 
     void update() {
@@ -1218,7 +1562,7 @@ public:
 
         View& v = game.v;
         if (v.seq != sentSeq) { changed = t; }
-        if (v.phase == PH_TRICK && t - changed > 1.5 * PACE) { game.gatherTrick(); changed = t; }
+        if (v.phase == PH_TRICK && t - changed > trickTime * PACE) { game.gatherTrick(); changed = t; }
         if (v.phase == PH_HAND) {
             int people = 0, waiting = 0;
             for (int i = 0; i < 4; ++i) if (seats[i].kind == SEAT_HUMAN) { ++people; waiting += !v.ready[i]; }
@@ -2107,14 +2451,16 @@ struct Sprite {
         x += (tx - x) * k; y += (ty - y) * k; rot += (trot - rot) * k; size += (tsize - size) * k; face += (tface - face) * f;
         alpha += (talpha - alpha) * (1 - std::exp(-dt * 7));
     }
-    void draw(Canvas& c, int card, float dim, float lift) const {
+    void draw(Canvas& c, int card, float dim, float lift, bool mark = false) const {
         if (zone == NONE || alpha < 0.02f) return;
         c.push(); c.move(x, y); c.turn(rot); c.scale(size, size); c.t.alpha *= alpha;
         c.shadow(-CW / 2 + 2, -CH / 2 + 4 + lift * 4, CW - 4, CH - 4, 9, 7 + lift * 7, rgb(0x1A1408, 0.38f));
+        if (mark) c.shadow(-CW / 2 - 5, -CH / 2 - 5, CW + 10, CH + 10, 13, 9, fade(GOLD, 0.95f));
         float turn = std::cos((1 - face) * PI);
         c.scale(std::max(0.02f, std::fabs(turn)), 1);
         if (turn > 0) drawCardFace(c, card); else drawCardBack(c);
         if (dim > 0) c.box(-CW / 2, -CH / 2, CW, CH, 9, fade(rgb(0x8E8672), dim));
+        if (mark) c.ring(-CW / 2 - 3, -CH / 2 - 3, CW + 6, CH + 6, 11, 4, GOLD);
         c.pop();
     }
 };
@@ -2141,6 +2487,7 @@ struct App {
     View shown; bool haveShown = false;                              // what the sprites currently represent
     Sprite card[32]; double dealt = 0; int picked = -1; string caption;
     int sentBidSeq = -1;
+    Coach coach; bool coachOn = false; int lesson = -1;              // lesson: page of the introduction, -1 when done
 
     // ---- small widgets ------------------------------------------------------
     bool over(float x, float y, float w, float h) const { return live && mx >= x && mx < x + w && my >= y && my < y + h; }
@@ -2211,12 +2558,14 @@ struct App {
     void go(Screen s) { commitField(); if (screen == SC_JOIN && s != SC_JOIN) { finder.stop(); dialer.cancel(); } screen = s; notice.clear(); if (s == SC_JOIN) finder.start(); }
     void leave() {
         client.close(); host.reset(); client.token = 0; client.lost.clear(); joined.clear();
+        coach.forget(); coachOn = false; lesson = -1;
         menuOpen = lastOpen = false; haveShown = false; go(SC_MENU);
     }
-    void openTable(bool network) {
+    void openTable(bool network, bool tutorial = false) {
         commitField();
+        coach.forget(); coachOn = tutorial; lesson = tutorial ? 0 : -1;
         host = std::make_unique<Host>();
-        host->configure(rules, level);
+        if (tutorial) host->configure(Rules(), 0); else host->configure(rules, level);
         if (network && !host->open(port)) { host.reset(); notice = "Couldn't open port " + std::to_string(port) + ". Is another table already running here?"; return; }
         client.close(); client.token = 0; client.attach(host->attachLocal(name)); joined.clear();
         if (!network) host->begin();
@@ -2233,6 +2582,7 @@ struct App {
 
     void follow(const View& n) {
         double t = now();
+        if (!haveShown) sentBidSeq = -1;                             // a new table counts from zero again
         bool newHand = !haveShown || n.handNo != shown.handNo || (shown.phase == PH_LOBBY && n.phase != PH_LOBBY) || n.me != shown.me;
         bool joinedLate = newHand && n.nPlayed > 0;
         shown = n; haveShown = true;
@@ -2285,9 +2635,10 @@ struct App {
         c.text(SANS, 16, x, 262, "Your name", INK);
         field(F_NAME, x, 272, 300, name, "Your name");
         if (button(x, 336, 300, 50, "Play the computer", STRONG)) go(SC_SOLO);
-        if (button(x, 398, 300, 50, "Host a table")) go(SC_HOST);
-        if (button(x, 460, 145, 46, "Join a table")) go(SC_JOIN);
-        if (button(x + 155, 460, 145, 46, "How to play")) { commitField(); back = SC_MENU; screen = SC_RULES; }
+        if (button(x, 398, 145, 46, "Tutorial")) { openTable(false, true); return; }
+        if (button(x + 155, 398, 145, 46, "How to play")) { commitField(); back = SC_MENU; screen = SC_RULES; }
+        if (button(x, 456, 145, 46, "Host a table")) go(SC_HOST);
+        if (button(x + 155, 456, 145, 46, "Join a table")) go(SC_JOIN);
         if (link(x, 520, "Quit")) quitting = true;
         static const int SHOW[] = { 8 * CLUBS + 4, 8 * DIAMONDS + 6, THREE_SPADES, 8 * SPADES + 5, FIVE_HEARTS };
         for (int i = 0; i < 5; ++i) {
@@ -2349,7 +2700,7 @@ struct App {
             { "The play", "The highest bidder names trump, unless the bid was no trump, and leads the first card. Follow suit if you can. If you can't, play anything. The highest trump takes the trick, or the highest card of the suit led. The winner leads next." },
             { "Keeping score", "Make your bid and you score everything you took. Miss it and you lose what you bid. No trump counts double both ways. The other side scores what they took." },
             { "Winning", string("First to 52 wins") + (r.sixtyTwo ? ", or 62 once anyone has made a no trump bid." : ".") + (r.bidToGoOut ? " Within 7 of the target, you only add points on hands where your side won the bid." : "") + " If both sides get there on the same hand, the bidders win." },
-            { "Keys", "Left and right pick a card, Enter plays it. T to talk, L for the last trick, F for full screen, Esc for the menu." } };
+            { "Keys", "Left and right pick a card, Enter plays it. T to talk, L for the last trick, C for the coach when you play the computer, F for full screen, Esc for the menu." } };
         float y = 156; for (auto& p : left) { c.text(SLAB, 23, x + 36, y, p.head, RED); y = c.para(SANS, 17, x + 36, y + 27, 424, p.body, INK, 1.42f) + 22; }
         y = 156;       for (auto& p : right) { c.text(SLAB, 23, x + 500, y, p.head, RED); y = c.para(SANS, 17, x + 500, y + 27, 424, p.body, INK, 1.42f) + 18; }
     }
@@ -2534,7 +2885,76 @@ struct App {
         }
         c.text(SANS, 16, bx + w / 2, by + h - 16, verb(t.winner, "took it", "took it"), INK, CENTRE);
     }
-    void bidPanel() {
+    //  ---- tutorial ----------------------------------------------------------
+    //  Only at a table of your own: with other people it would be whispering.
+    bool canCoach() const { return host && !host->listening() && joined.empty(); }
+    bool coaching() const { return coachOn && canCoach(); }
+    void setCoach(bool on) { coachOn = on; if (!on) coach.forget(); }
+    const Advice* advice() {                                         // what to do now, once the coach has made up its mind
+        const View& v = shown;
+        bool mine = v.turn == v.me && (v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY);
+        return coaching() && lesson < 0 && mine && sentBidSeq != int(v.seq) ? coach.ask(v) : nullptr;
+    }
+    void point(float x, float y, float w, float h) {                 // a gold frame around the suggested button
+        c.ring(x - 7, y - 7, w + 14, h + 14, 12, 4, fade(GOLD, 0.35f)); c.ring(x - 4, y - 4, w + 8, h + 8, 9, 3.5f, GOLD);
+    }
+    void coachPanel(const Advice* tip) {
+        const View& v = shown; const bool mine = v.turn == v.me && (v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY);
+        Advice told; if (tip) told = *tip; else if (mine) told.head = "Let me think..."; else told = narrate(v);
+        const bool next = v.phase == PH_TRICK;
+        const float x = gl.vw / 2 + 310, w = std::min(gl.vw - 78 - x, 320.f), y = 164, in = w - 32, most = seatSpot(3).y + 112 - y;
+        float hs = 22, size = 16.5f, h = 0; vector<string> head; vector<vector<string>> body;
+        for (;; size -= 0.5f) {                                      // long advice gets slightly smaller type
+            head = Canvas::wrap(SLAB, hs, in, told.head); body.clear();
+            h = 46 + float(head.size()) * 27 + (next ? 48.f : 6.f);
+            for (auto& p : told.body) { body.push_back(Canvas::wrap(SANS, size, in, p)); h += float(body.back().size()) * size * 1.3f + 8; }
+            if (h <= most || size <= 13) break;
+        }
+        paper(x, y, w, h);
+        c.text(SANS, 15, x + 16, y + 25, "Coach", RED);
+        float ty = y + 51;
+        for (auto& l : head) { c.text(SLAB, hs, x + 16, ty, l, mine && !tip ? GREY : INK); ty += 27; }
+        ty -= 2;
+        for (auto& p : body) { for (auto& l : p) { c.text(SANS, size, x + 16, ty, l, INK); ty += size * 1.3f; } ty += 8; }
+        if (next && (button(x + w - 100, y + h - 48, 84, 34, "Next", STRONG, true, 17) || enterPressed())) host->moveOn();
+    }
+    void smallCard(int id, float x, float y, bool mark = false) {
+        Sprite s; s.zone = Sprite::HAND; s.face = 1; s.size = 0.68f; s.x = x; s.y = y; s.draw(c, id, 0, 0.2f, mark);
+    }
+    void lessonPanel() {
+        const View& v = shown; V2 m = middle(); const float w = 620, h = 380, x = m.x - w / 2, y = std::max(m.y - h / 2 + 6, 20.f);
+        const string pal = v.name[partner(v.me)], one = v.name[(v.me + 1) & 3], two = v.name[(v.me + 3) & 3];
+        paper(x, y, w, h);
+        static const char* const HEAD[] = { "You and your partner", "Taking tricks", "Ten points in every hand", "Bidding" };
+        c.text(SLAB, 30, x + 32, y + 50, HEAD[lesson], INK);
+        const float px_ = x + 32, pw = w - 64, py_ = y + 86, cy = y + 230;
+        auto under = [&](float at, const string& s, Color col = GREY) { c.text(SANS, 16, at, cy + 73, s, col, CENTRE); };
+        if (lesson == 0) {
+            float ny = c.para(SANS, 18, px_, py_, pw, pal + " sits across from you and is your partner. Whatever either of you takes counts for both. " + one + " and " + two + " play against you.", INK);
+            ny = c.para(SANS, 18, px_, ny + 14, pw, "On your turn, the coach on the right suggests what to do and tells you why, and the suggestion gets a gold frame. The coach only sees the cards you can see. You can always choose something else.", INK);
+            c.para(SANS, 18, px_, ny + 14, pw, "The first side to 52 points wins.", INK);
+        }
+        else if (lesson == 1) {
+            c.para(SANS, 18, px_, py_, pw, "Everyone plays one card, and the best card takes all four. If you have the suit that was led, you have to play it. The highest card of that suit wins, unless someone plays a trump.", INK);
+            static const int T[] = { 8 * DIAMONDS + 2, 8 * DIAMONDS + 6, 8 * DIAMONDS + 4, 8 * CLUBS + 1 }; static const char* const N[] = { "leads", "", "", "trump, so it wins" };
+            for (int i = 0; i < 4; ++i) { float at = x + w / 2 + (float(i) - 1.5f) * 118; smallCard(T[i], at, cy, i == 3); under(at, N[i], i == 3 ? INK : GREY); }
+        }
+        else if (lesson == 2) {
+            c.para(SANS, 18, px_, py_, pw, "There are eight tricks, worth 1 point each. Two cards change that, so watch for them: try to win the 5 of hearts, and try to make the other side take the 3 of spades.", INK);
+            smallCard(FIVE_HEARTS, x + w / 2 - 90, cy); under(x + w / 2 - 90, "5 more points", INK);
+            smallCard(THREE_SPADES, x + w / 2 + 90, cy); under(x + w / 2 + 90, "3 points off", INK);
+        }
+        else {
+            float ny = c.para(SANS, 18, px_, py_, pw, "Before the cards are played, everyone gets one turn to bid: how many points will your side take? The highest bidder names trump and leads the first card.", INK);
+            ny = c.para(SANS, 18, px_, ny + 14, pw, "Make your bid and you score everything you took. Miss it and you lose what you bid. The other side keeps whatever they take.", INK);
+            c.para(SANS, 18, px_, ny + 14, pw, "You can also bid no trump. It beats the same number with trump, and it counts double, made or missed.", INK);
+        }
+        c.text(SANS, 16, x + w / 2, y + h - 30, std::to_string(lesson + 1) + " of 4", GREY, CENTRE);
+        if (lesson > 0 ? button(x + 32, y + h - 60, 110, 44, "Back") : link(x + 32, y + h - 56, "Skip this")) lesson = lesson > 0 ? lesson - 1 : -1;
+        else if (button(x + w - 182, y + h - 60, 150, 44, lesson < 3 ? "Next" : "Start", STRONG) || enterPressed()) lesson = lesson < 3 ? lesson + 1 : -1;
+    }
+
+    void bidPanel(const Advice* tip) {
         View& v = shown; V2 m = middle(); float w = 560, h = 276, x = m.x - w / 2, y = m.y - h / 2 + 4;
         paper(x, y, w, h);
         int high = v.highBid(), hs = v.me; for (int s = 1; s <= 4; ++s) { int k = (v.dealer + s) & 3; if (high && v.bids[k] == high) hs = k; }
@@ -2550,12 +2970,16 @@ struct App {
             for (int i = 0; i < n; ++i) {
                 int b = (first + i) * 2 + row;
                 if (button(x + 112 + bw * float(i), ry, bw - 7, 48, std::to_string(first + i), PLAIN, open && v.legalBid(b), 21)) { client.bid(b); sentBidSeq = int(v.seq); }
+                if (tip && tip->value == b) point(x + 112 + bw * float(i), ry, bw - 7, 48);
             }
         }
-        if (v.legalBid(BID_PASS)) { if (button(x + 24, y + 212, w - 48, 44, "Pass", STRONG, open)) { client.bid(BID_PASS); sentBidSeq = int(v.seq); } }
+        if (v.legalBid(BID_PASS)) {
+            if (button(x + 24, y + 212, w - 48, 44, "Pass", STRONG, open)) { client.bid(BID_PASS); sentBidSeq = int(v.seq); }
+            if (tip && tip->value == BID_PASS) point(x + 24, y + 212, w - 48, 44);
+        }
         else c.text(SANS, 17, x + w / 2, y + 240, "No trump counts double, made or missed.", GREY, CENTRE);
     }
-    void trumpPanel() {
+    void trumpPanel(const Advice* tip) {
         V2 m = middle(); float w = 520, h = 220, x = m.x - w / 2, y = m.y - h / 2; bool open = sentBidSeq != int(shown.seq);
         paper(x, y, w, h);
         c.text(SLAB, 27, m.x, y + 42, "You took it for " + bidName(shown.contract) + ". Name trump.", INK, CENTRE);
@@ -2563,6 +2987,7 @@ struct App {
         for (int i = 0; i < 4; ++i) {
             float bx = x + 24 + float(i) * 120, by = y + 66; int s = ORDER[i];
             if (button(bx, by, 112, 130, "", PLAIN, open)) { client.trump(s); sentBidSeq = int(shown.seq); }
+            if (tip && tip->value == s) point(bx, by, 112, 130);
             c.suit(s, 56, bx + 56, by + 50, suitColor(s)); string n = SUIT_NAME[s]; n[0] = char(n[0] - 32);
             c.text(SANS, 17, bx + 56, by + 112, n, INK, CENTRE);
         }
@@ -2601,6 +3026,10 @@ struct App {
     void drawTable(float dt, double t) {
         View& v = shown;
         bool myTurn = v.turn == v.me, canPlay = v.phase == PH_PLAY && myTurn && t > dealt + 0.6;
+        if (canCoach() && keyPressed('C')) setCoach(!coachOn);
+        const Advice* tip = t > dealt + 0.6 ? advice() : nullptr;
+        const int hint = tip && v.phase == PH_PLAY ? tip->value : -1;
+        if (host) host->slowDown(coaching());
         opponents(t);
         scoreSheet(); contractCard();
         for (int s = 0; s < 4; ++s) if (rel(s)) plate(s);
@@ -2631,6 +3060,7 @@ struct App {
         for (int i = 0; i < n; ++i) {
             Sprite& s = card[hand[size_t(i)]]; float o = float(i) - float(n - 1) / 2;
             bool ok = legal & bit(hand[size_t(i)]), up = ok && (hover == i || picked == hand[size_t(i)]);
+            if (hint >= 0 && hover < 0 && picked < 0 && hand[size_t(i)] == hint) up = true;
             s.aim(homeX(i), home.y + o * o * 1.3f - (up ? 22.f : 0.f), o * 0.022f, 1);
             float l = homeX(i) - CW / 2, w = i == n - 1 ? CW : gap;
             if (ok && clicked(l, home.y - CH / 2 - 8, w, CH + 40)) send = hand[size_t(i)];
@@ -2642,7 +3072,7 @@ struct App {
         vector<int> order; for (int i = 0; i < 32; ++i) if (card[i].zone == Sprite::TRICK || card[i].zone == Sprite::GONE) order.push_back(i);
         std::sort(order.begin(), order.end(), [&](int a, int b) { return card[a].order < card[b].order; });
         for (int i : order) card[i].draw(c, i, 0, 0.3f);
-        for (int i = 0; i < n; ++i) { int id = hand[size_t(i)]; bool ok = legal & bit(id); if (t >= card[id].wait) card[id].draw(c, id, canPlay && !ok ? 0.42f : 0.f, ok && (hover == i || picked == id) ? 1.f : 0.f); }
+        for (int i = 0; i < n; ++i) { int id = hand[size_t(i)]; bool ok = legal & bit(id); if (t >= card[id].wait) card[id].draw(c, id, canPlay && !ok ? 0.42f : 0.f, ok && (hover == i || picked == id) ? 1.f : 0.f, id == hint); }
 
         string say = caption; bool mineNow = false;
         if (say.empty()) {
@@ -2660,8 +3090,9 @@ struct App {
         if (people > 1 || !joined.empty()) drawChat(24, gl.vh - 220, 220, 200, 6, false);
         lastTrick();
         bool settled = t > dealt + 0.9;
-        if (v.phase == PH_BID && myTurn && settled) bidPanel();
-        if (v.phase == PH_TRUMP && myTurn) trumpPanel();
+        if (coaching() && lesson < 0 && t > dealt + 0.6) coachPanel(tip);
+        if (v.phase == PH_BID && myTurn && settled && lesson < 0) bidPanel(tip);
+        if (v.phase == PH_TRUMP && myTurn) trumpPanel(tip);
         if (v.phase == PH_HAND || v.phase == PH_OVER) handPanel();
     }
     void veil() { c.box(0, 0, gl.vw, gl.vh, 0, rgb(0x1A1611, 0.5f)); }
@@ -2694,7 +3125,7 @@ struct App {
     }
     void frame() {
         double t = now(); float dt = float(std::min(t - last, 0.1)); last = t;
-        if (host) host->update();
+        if (host && !(lesson >= 0 && client.haveView)) host->update();       // the game waits for the introduction
         finder.update();
         if (client.update()) { follow(client.v); wake(2.5); }
         typeKeys();
@@ -2713,10 +3144,12 @@ struct App {
         case SC_RULES: drawRules(); break;
         case SC_TABLE: {
             bool lost = !client.lost.empty();
-            live = !menuOpen && !lost;
+            live = !menuOpen && !lost && lesson < 0;
             if (!client.haveView) { if (!lost) c.text(SLAB, 30, gl.vw / 2, gl.vh / 2, "Taking a seat...", INK, CENTRE); }
             else if (client.v.phase == PH_LOBBY) drawLobby();
             else drawTable(dt, t);
+            live = !menuOpen && !lost;
+            if (screen == SC_TABLE && lesson >= 0 && client.haveView) lessonPanel();
             live = true;
             if (screen != SC_TABLE) break;
             if (lost) drawLost();
@@ -2730,11 +3163,13 @@ struct App {
         pressed = released = false; keys.clear();
     }
     void drawPause() {
-        veil(); float w = 320, x = gl.vw / 2 - w / 2, y = gl.vh / 2 - 130;
-        paper(x, y, w, 244);
+        const float more = canCoach() ? 64.f : 0.f;
+        veil(); float w = 320, x = gl.vw / 2 - w / 2, y = gl.vh / 2 - 130 - more / 2;
+        paper(x, y, w, 244 + more);
         if (button(x + 30, y + 30, w - 60, 50, "Keep playing", STRONG)) menuOpen = false;
         if (button(x + 30, y + 94, w - 60, 50, "How to play")) { back = SC_TABLE; screen = SC_RULES; }
-        if (button(x + 30, y + 158, w - 60, 50, host && host->listening() ? "Close the table" : "Leave the game")) leave();
+        if (more > 0 && button(x + 30, y + 158, w - 60, 50, coachOn ? "Turn the coach off" : "Turn the coach on")) { setCoach(!coachOn); menuOpen = false; }
+        if (button(x + 30, y + 158 + more, w - 60, 50, host && host->listening() ? "Close the table" : "Leave the game")) leave();
     }
     void drawLost() {
         veil(); float w = 520, x = gl.vw / 2 - w / 2, y = gl.vh / 2 - 100;
@@ -2851,6 +3286,36 @@ static int selfTest() {
         std::printf("        Medium beat Easy in %d of %d matches\n", wins, games);
         check(wins * 2 > games, "Medium is stronger than Easy");
     }
+    std::printf("Coach\n");
+    {
+        std::mt19937_64 q(21); Brain b(4); b.teach = true; bool legal = true, full = true, honest = true; int claims = 0;
+        for (int k = 0; k < 12 && legal; ++k) {
+            Game g(q()); g.start(); for (int i = 0; i < 4; ++i) g.v.name[i] = AI_NAMES[i];
+            while (legal && g.v.phase != PH_HAND && g.v.phase != PH_OVER) {
+                for (int s = 0; s < 4; ++s) if (s != g.v.turn || g.v.phase == PH_TRICK) { Advice n = narrate(g.viewFor(s)); full &= !n.head.empty() && !n.body.empty(); }
+                if (g.v.phase == PH_TRICK) { g.gatherTrick(); continue; }
+                const int seat = g.v.turn; const View v = g.viewFor(seat);
+                const Advice o = advise(v, b.decide(v, k % 3 ? 0 : 1)); full &= !o.head.empty() && !o.body.empty();
+                if (v.phase == PH_PLAY) {                            // hold "can't be beaten" against the real cards
+                    string all; for (auto& x : o.body) all += x;
+                    const bool never = all.find("other side can't beat it") != string::npos || all.find("has this trick won") != string::npos, trumpOnly = all.find("Only a trump can") != string::npos;
+                    if (never || trumpOnly) {
+                        ++claims; int led = g.ledSuit(), top = o.value;
+                        if (led >= 0) { const TrickInfo t = tricksOf(v).back(); int best = t.card[(t.winner - t.leader) & 3]; if (!beats(top, best, v.trump)) top = best; }
+                        else led = suitOf(top);
+                        for (int i = (v.nPlayed & 3) + 1; i < 4; ++i) {
+                            int s = (seat + i - (v.nPlayed & 3)) & 3; if (teamOf(s) == teamOf(seat)) continue;
+                            for (int x = 0; x < 32; ++x) if ((legalPlays(g.hands[s], led) & bit(x)) && beats(x, top, v.trump) && (never || suitOf(x) == suitOf(top))) honest = false;
+                        }
+                    }
+                }
+                legal = g.v.phase == PH_BID ? g.bid(seat, o.value) : g.v.phase == PH_TRUMP ? g.chooseTrump(seat, o.value) : g.play(seat, o.value);
+            }
+        }
+        check(legal, "the coach only suggests legal bids and plays");
+        check(full, "the coach always has something to say");
+        check(honest && claims > 20, "when the coach says a card can't be beaten, it can't");
+    }
     std::printf("Network\n");
     {
         PACE = 0; netStart();
@@ -2937,11 +3402,12 @@ static void smoothSwaps() {                                          // wait for
 }
 
 int main(int argc, char** argv) {
-    string name, join; bool solo = false, hosting = false, full = false; int port = DEFAULT_PORT, w = 1280, h = 720;
+    string name, join; bool solo = false, tutorial = false, hosting = false, full = false; int port = DEFAULT_PORT, w = 1280, h = 720;
     for (int i = 1; i < argc; ++i) {
         string a = argv[i]; auto next = [&]() -> string { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--selftest") return selfTest();
         else if (a == "--solo") solo = true;
+        else if (a == "--tutorial") tutorial = true;
         else if (a == "--host") hosting = true;
         else if (a == "--join") join = next();
         else if (a == "--name") name = next();
@@ -2949,7 +3415,7 @@ int main(int argc, char** argv) {
         else if (a == "--size") { int x = 0, y = 0; if (std::sscanf(next().c_str(), "%dx%d", &x, &y) == 2 && x >= 320 && y >= 200) { w = x; h = y; } }
         else if (a == "--fullscreen") full = true;
         else if (a == "--help" || a == "-h") {
-            std::puts("kaiser [--solo | --host | --join address[:port]] [--name NAME] [--port N] [--size WxH] [--fullscreen] [--selftest]");
+            std::puts("kaiser [--solo | --tutorial | --host | --join address[:port]] [--name NAME] [--port N] [--size WxH] [--fullscreen] [--selftest]");
             return 0;
         }
     }
@@ -2984,7 +3450,8 @@ int main(int argc, char** argv) {
     app->gl.resize(glutGet(GLUT_WINDOW_WIDTH), glutGet(GLUT_WINDOW_HEIGHT));
     smoothSwaps();
     if (full) { app->full = true; glutFullScreen(); }
-    if (solo) app->openTable(false);
+    if (tutorial) app->openTable(false, true);
+    else if (solo) app->openTable(false);
     else if (hosting) { app->openTable(true); if (app->screen != SC_TABLE) app->screen = SC_HOST; }
     else if (!join.empty()) { app->address = join; app->go(SC_JOIN); app->dial(join); }
 
