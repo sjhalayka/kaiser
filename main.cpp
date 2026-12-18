@@ -1,5 +1,5 @@
 // ============================================================================
-//  KAISER  -  the Saskatchewan card game
+//  Three-Spot -  the Saskatchewan card game
 //  Single-file C++17 / OpenGL 4.3 / GLUT (freeglut) / GLEW
 //
 //  * Single player against computer players (three strengths)
@@ -8,23 +8,23 @@
 //
 //  BUILD
 //    Debian/Ubuntu   sudo apt install g++ freeglut3-dev libglew-dev
-//                    g++ -std=c++17 -O2 kaiser.cpp -o kaiser -lglut -lGLEW -lGL -pthread
+//                    g++ -std=c++17 -O2 Three-Spot.cpp -o Three-Spot -lglut -lGLEW -lGL -pthread
 //    Fedora          sudo dnf install gcc-c++ freeglut-devel glew-devel
 //                    (same g++ line)
 //    Windows/MSYS2   pacman -S mingw-w64-ucrt-x86_64-{gcc,freeglut,glew}
-//                    g++ -std=c++17 -O2 kaiser.cpp -o kaiser.exe -lfreeglut -lglew32 -lopengl32 -lws2_32
+//                    g++ -std=c++17 -O2 Three-Spot.cpp -o Three-Spot.exe -lfreeglut -lglew32 -lopengl32 -lws2_32
 //    Windows/MSVC    vcpkg install freeglut glew
-//                    cl /std:c++17 /O2 /EHsc kaiser.cpp freeglut.lib glew32.lib opengl32.lib ws2_32.lib
+//                    cl /std:c++17 /O2 /EHsc Three-Spot.cpp freeglut.lib glew32.lib opengl32.lib ws2_32.lib
 //    (macOS stops at OpenGL 4.1, so this cannot run there.)
 //
 //  RUN
-//    ./kaiser                        menus
-//    ./kaiser --solo                 straight into a game against the computer
-//    ./kaiser --tutorial             learn the game with the coach
-//    ./kaiser --host                 open a table other people can join
-//    ./kaiser --join 192.168.1.20    join a table (add :port if it is not 5253)
-//    ./kaiser --name Olga --port 5253 --size 1600x900 --fullscreen
-//    ./kaiser --selftest             check rules, computer players and networking
+//    ./Three-Spot                        menus
+//    ./Three-Spot --solo                 straight into a game against the computer
+//    ./Three-Spot --tutorial             learn the game with the coach
+//    ./Three-Spot --host                 open a table other people can join
+//    ./Three-Spot --join 192.168.1.20    join a table (add :port if it is not 5253)
+//    ./Three-Spot --name Olga --port 5253 --size 1600x900 --fullscreen
+//    ./Three-Spot --selftest             check rules, computer players and networking
 //
 //  Playing over the internet: the host forwards TCP port 5253 on their router
 //  and gives the others their public address. On a home network, tables show up
@@ -1457,13 +1457,13 @@ class Host {
             char buf[64]; sockaddr_in from{}; socklen_type len = sizeof from;
             int got = int(recvfrom(beacon, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &len));
             if (got < 0) break;
-            if (string(buf, size_t(got)) != "KAISER?") continue;
+            if (string(buf, size_t(got)) != "Three-Spot?") continue;
             int open = 0; for (auto& s : seats) open += s.kind != SEAT_HUMAN;
             Writer w('K'); w.w32(MAGIC).w8(PROTOCOL).w16(port_).w8(open).w8(inGame()).str(hostName());
             sendto(beacon, w.b.data(), int(w.b.size()), 0, reinterpret_cast<sockaddr*>(&from), len);
         }
     }
-    string hostName() const { for (auto& s : seats) if (s.conn && s.conn->isHost) return s.name; return "Kaiser"; }
+    string hostName() const { for (auto& s : seats) if (s.conn && s.conn->isHost) return s.name; return "Three-Spot"; }
 
     void runComputers() {
         View& v = game.v;
@@ -1650,7 +1650,7 @@ struct Finder {
             asked = t;
             for (const char* to : { "255.255.255.255", "127.0.0.1" }) for (int p = 0; p < PORT_TRIES; ++p) {
                 sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(u16(DEFAULT_PORT + p)); inet_pton(AF_INET, to, &a.sin_addr);
-                sendto(s, "KAISER?", 7, 0, reinterpret_cast<sockaddr*>(&a), sizeof a);
+                sendto(s, "Three-Spot?", 7, 0, reinterpret_cast<sockaddr*>(&a), sizeof a);
             }
         }
         for (int i = 0; i < 32; ++i) {
@@ -2013,9 +2013,9 @@ void main() {
 })";
 
 static void fail(const string& why) {
-    std::fprintf(stderr, "Kaiser: %s\n", why.c_str());
+    std::fprintf(stderr, "Three-Spot: %s\n", why.c_str());
 #if defined(_WIN32)
-    MessageBoxA(nullptr, why.c_str(), "Kaiser", MB_OK | MB_ICONERROR);
+    MessageBoxA(nullptr, why.c_str(), "Three-Spot", MB_OK | MB_ICONERROR);
 #endif
     std::exit(1);
 }
@@ -2630,7 +2630,7 @@ struct App {
     // ---- menu screens -------------------------------------------------------
     void drawMenu() {
         float w = gl.vw, x = w / 2 - 520;
-        c.text(SLAB, 132, x - 6, 172, "Kaiser", INK);
+        c.text(SLAB, 132, x - 6, 172, "Three-Spot", INK);
         c.text(SANS, 20, x, 214, "Four players, 32 cards, and one five of hearts.", INK);
         c.text(SANS, 16, x, 262, "Your name", INK);
         field(F_NAME, x, 272, 300, name, "Your name");
@@ -3225,7 +3225,7 @@ static void onTimer(int) {
 }
 
 // ============================================================================
-//  6. SELF-TEST  (./kaiser --selftest)
+//  6. SELF-TEST  (./Three-Spot --selftest)
 // ============================================================================
 
 static int failures = 0;
@@ -3415,7 +3415,7 @@ int main(int argc, char** argv) {
         else if (a == "--size") { int x = 0, y = 0; if (std::sscanf(next().c_str(), "%dx%d", &x, &y) == 2 && x >= 320 && y >= 200) { w = x; h = y; } }
         else if (a == "--fullscreen") full = true;
         else if (a == "--help" || a == "-h") {
-            std::puts("kaiser [--solo | --tutorial | --host | --join address[:port]] [--name NAME] [--port N] [--size WxH] [--fullscreen] [--selftest]");
+            std::puts("Three-Spot [--solo | --tutorial | --host | --join address[:port]] [--name NAME] [--port N] [--size WxH] [--fullscreen] [--selftest]");
             return 0;
         }
     }
@@ -3428,7 +3428,7 @@ int main(int argc, char** argv) {
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA);
     glutInitWindowSize(w, h);
     glutSetOption(GLUT_ACTION_ON_WINDOW_CLOSE, GLUT_ACTION_GLUTMAINLOOP_RETURNS);
-    if (!glutCreateWindow("Kaiser")) fail("Couldn't open a window.");
+    if (!glutCreateWindow("Three-Spot")) fail("Couldn't open a window.");
 
     glewExperimental = GL_TRUE;
     GLenum err = glewInit();
