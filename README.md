@@ -1,4 +1,4 @@
-Kaiser card game.
+Three-Spot card game.
 
 Compiles using Visual Studio.
 
